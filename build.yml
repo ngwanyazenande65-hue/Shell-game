@@ -1,0 +1,283 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/fun/cups
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'fun.cups'
+              compileSdk 34
+              defaultConfig { applicationId 'fun.cups'; minSdk 26; targetSdk 34; versionCode 1; versionName '1' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+            <application android:label="Cup Tracker">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".Tracker" android:foregroundServiceType="mediaProjection"/>
+            </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/fun/cups/MainActivity.java <<'EOF'
+          package fun.cups;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.media.projection.MediaProjectionManager;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Button;
+
+          public class MainActivity extends Activity {
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  Button start = new Button(this);
+                  start.setText("Start tracker");
+                  start.setOnClickListener(v -> {
+                      if (!Settings.canDrawOverlays(this)) {
+                          startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:" + getPackageName())));
+                          return;
+                      }
+                      MediaProjectionManager m = getSystemService(MediaProjectionManager.class);
+                      startActivityForResult(m.createScreenCaptureIntent(), 1);
+                  });
+                  setContentView(start);
+              }
+              @Override protected void onActivityResult(int req, int res, Intent data) {
+                  if (res != RESULT_OK) return;
+                  startForegroundService(new Intent(this, Tracker.class)
+                          .putExtra("code", res).putExtra("data", data));
+                  moveTaskToBack(true);
+              }
+          }
+          EOF
+          cat > app/src/main/java/fun/cups/Tracker.java <<'EOF'
+          package fun.cups;
+          import android.app.*;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import android.graphics.*;
+          import android.hardware.display.DisplayManager;
+          import android.media.*;
+          import android.media.projection.*;
+          import android.os.*;
+          import android.util.DisplayMetrics;
+          import android.view.*;
+          import android.widget.TextView;
+          import java.nio.ByteBuffer;
+          import java.util.*;
+
+          public class Tracker extends Service {
+              static class Blob { float x, y, w, h; int n; }
+              TextView bubble;
+              MediaProjection projection;
+              Handler worker, ui = new Handler(Looper.getMainLooper());
+              float[][] pos = new float[3][2], vel = new float[3][2];
+              long[] seen = new long[3];
+              float cupW;
+              int target = -1;
+              boolean hidden, moved, unsure;
+              long lastMove;
+
+              @Override public IBinder onBind(Intent i) { return null; }
+
+              @Override public int onStartCommand(Intent in, int flags, int id) {
+                  if (projection != null) return START_NOT_STICKY;
+                  getSystemService(NotificationManager.class).createNotificationChannel(
+                          new NotificationChannel("t", "Tracker", NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, "t").setContentTitle("Cup Tracker running")
+                          .setSmallIcon(android.R.drawable.ic_menu_view).build();
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
+                  else startForeground(1, n);
+
+                  bubble = new TextView(this);
+                  bubble.setText("Watching");
+                  bubble.setTextColor(Color.WHITE);
+                  bubble.setBackgroundColor(0xDD222222);
+                  bubble.setTextSize(20);
+                  bubble.setPadding(30, 20, 30, 20);
+                  bubble.setOnLongClickListener(v -> { stopSelf(); return true; });
+                  WindowManager.LayoutParams p = new WindowManager.LayoutParams(-2, -2,
+                          WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+                  p.gravity = Gravity.TOP | Gravity.END;
+                  p.y = 150;
+                  getSystemService(WindowManager.class).addView(bubble, p);
+
+                  HandlerThread t = new HandlerThread("vision");
+                  t.start();
+                  worker = new Handler(t.getLooper());
+
+                  DisplayMetrics d = new DisplayMetrics();
+                  getSystemService(WindowManager.class).getDefaultDisplay().getRealMetrics(d);
+                  int w = d.widthPixels / 2, h = d.heightPixels / 2;
+                  projection = getSystemService(MediaProjectionManager.class)
+                          .getMediaProjection(in.getIntExtra("code", 0), in.getParcelableExtra("data"));
+                  projection.registerCallback(new MediaProjection.Callback() {
+                      @Override public void onStop() { stopSelf(); }
+                  }, ui);
+                  ImageReader reader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 3);
+                  reader.setOnImageAvailableListener(r -> {
+                      Image img = r.acquireLatestImage();
+                      if (img == null) return;
+                      try { process(img); } finally { img.close(); }
+                  }, worker);
+                  projection.createVirtualDisplay("cups", w, h, d.densityDpi / 2,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, null);
+                  worker.post(new Runnable() {
+                      public void run() { publish(); worker.postDelayed(this, 200); }
+                  });
+                  return START_NOT_STICKY;
+              }
+
+              void process(Image img) {
+                  Image.Plane pl = img.getPlanes()[0];
+                  ByteBuffer buf = pl.getBuffer();
+                  int w = img.getWidth() / 2, h = img.getHeight() / 2;
+                  byte[] red = new byte[w * h], orange = new byte[w * h];
+                  for (int y = 0; y < h; y++)
+                      for (int x = 0; x < w; x++) {
+                          int i = y * 2 * pl.getRowStride() + x * 2 * pl.getPixelStride();
+                          int r = buf.get(i) & 255, g = buf.get(i + 1) & 255, b = buf.get(i + 2) & 255;
+                          if (r > 110 && g < 85 && b < 85 && r > 2 * g) red[y * w + x] = 1;
+                          else if (r > 190 && g > 90 && g < 215 && b < 110) orange[y * w + x] = 1;
+                      }
+                  List<Blob> cups = blobs(red, w, h, 150);
+                  cups.removeIf(c -> c.h / c.w < 0.9f || c.h / c.w > 1.9f || c.n < 0.6f * c.w * c.h);
+                  cups.sort((a, b) -> b.n - a.n);
+                  if (cups.size() > 3) cups = new ArrayList<>(cups.subList(0, 3));
+                  List<Blob> balls = blobs(orange, w, h, 30);
+                  long now = SystemClock.uptimeMillis();
+
+                  if (cups.size() == 3) {
+                      cups.sort((a, b) -> Float.compare(a.x, b.x));
+                      for (Blob ball : balls) {
+                          if (ball.w / ball.h < 0.7f || ball.w / ball.h > 1.4f) continue;
+                          for (int k = 0; k < 3; k++) {
+                              Blob c = cups.get(k);
+                              if (Math.abs(c.x - ball.x) < c.w * 0.5f && ball.y > c.y && ball.y - c.y < c.h * 2) {
+                                  for (int j = 0; j < 3; j++) {
+                                      Blob s = cups.get(j);
+                                      pos[j] = new float[]{s.x, s.y};
+                                      vel[j] = new float[2];
+                                      seen[j] = now;
+                                  }
+                                  cupW = c.w;
+                                  target = k;
+                                  hidden = true;
+                                  moved = unsure = false;
+                                  return;
+                              }
+                          }
+                      }
+                  }
+                  if (target < 0) return;
+                  cups.removeIf(c -> c.w > cupW * 1.25f || c.w < cupW * 0.75f);
+
+                  float[][] guess = new float[3][2];
+                  for (int k = 0; k < 3; k++) {
+                      float dt = Math.min(now - seen[k], 250);
+                      guess[k][0] = pos[k][0] + vel[k][0] * dt;
+                      guess[k][1] = pos[k][1] + vel[k][1] * dt;
+                  }
+                  int[][] orders = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+                  int[] best = null;
+                  float bestCost = Float.MAX_VALUE;
+                  for (int[] o : orders) {
+                      float cost = 0;
+                      for (int i = 0; i < cups.size(); i++)
+                          cost += Math.pow(cups.get(i).x - guess[o[i]][0], 2)
+                                + Math.pow(cups.get(i).y - guess[o[i]][1], 2);
+                      if (cost < bestCost) { bestCost = cost; best = o; }
+                  }
+                  for (int i = 0; i < cups.size(); i++) {
+                      int k = best[i];
+                      Blob c = cups.get(i);
+                      float dt = Math.max(now - seen[k], 1);
+                      float dx = c.x - pos[k][0], dy = c.y - pos[k][1];
+                      vel[k] = new float[]{dx / dt, dy / dt};
+                      if (Math.abs(dx) > 3) { moved = true; lastMove = now; }
+                      pos[k] = new float[]{c.x, c.y};
+                      seen[k] = now;
+                  }
+                  if (moved && now - seen[target] > 200) unsure = true;
+              }
+
+              void publish() {
+                  String text = "Watching";
+                  if (target >= 0 && hidden) {
+                      text = "Tracking...";
+                      if (moved && SystemClock.uptimeMillis() - lastMove > 900) {
+                          int rank = 0;
+                          for (int k = 0; k < 3; k++) if (pos[k][0] < pos[target][0]) rank++;
+                          text = new String[]{"LEFT", "MIDDLE", "RIGHT"}[rank] + (unsure ? " (not sure)" : "");
+                      }
+                  }
+                  String s = text;
+                  ui.post(() -> bubble.setText(s));
+              }
+
+              List<Blob> blobs(byte[] m, int w, int h, int min) {
+                  List<Blob> out = new ArrayList<>();
+                  int[] stack = new int[w * h];
+                  for (int start = 0; start < m.length; start++) {
+                      if (m[start] == 0) continue;
+                      int top = 0, n = 0, x0 = w, x1 = 0, y0 = h, y1 = 0;
+                      stack[top++] = start;
+                      m[start] = 0;
+                      while (top > 0) {
+                          int i = stack[--top], x = i % w, y = i / w;
+                          n++;
+                          x0 = Math.min(x0, x); x1 = Math.max(x1, x);
+                          y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+                          int[] near = {x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w};
+                          for (int j : near)
+                              if (j >= 0 && j < m.length && m[j] != 0) { m[j] = 0; stack[top++] = j; }
+                      }
+                      if (n < min) continue;
+                      Blob b = new Blob();
+                      b.n = n;
+                      b.w = x1 - x0 + 1; b.h = y1 - y0 + 1;
+                      b.x = (x0 + x1) / 2f; b.y = (y0 + y1) / 2f;
+                      out.add(b);
+                  }
+                  return out;
+              }
+
+              @Override public void onDestroy() {
+                  if (projection != null) projection.stop();
+                  if (bubble != null) getSystemService(WindowManager.class).removeView(bubble);
+                  if (worker != null) worker.getLooper().quit();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cup-tracker
+          path: app/build/outputs/apk/debug/app-debug.apk
